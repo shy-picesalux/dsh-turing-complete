@@ -566,9 +566,18 @@ func _board():
 			var w = sc[1][k]
 			var f = {}
 			f["id"] = int(k)
+			# schematic wire layout is [kind, points, color, error_state, comment]
+			# (input.update_wires reads them in exactly that order), so w[0] is the
+			# KIND - reporting it as the colour made every wire look colour 0.
 			if typeof(w) == TYPE_ARRAY and w.size() >= 2:
+				f["kind"] = w[0]
 				f["points"] = _parr(w[1])
-				f["color"] = w[0]
+				if w.size() > 2:
+					f["color"] = w[2]
+				if w.size() > 3:
+					f["error_state"] = w[3]
+				if w.size() > 4:
+					f["comment"] = str(w[4])
 			wires.append(f)
 	var names = _custom_names()
 	for c in comps:
@@ -719,7 +728,7 @@ func _cmd_place(op):
 	return _place_one(backend, g, f, kind, _pa(op.get("pos", [0, 0])), int(op.get("rot", 0)), _uid(op.get("custom_id", 0)), dev)
 
 func _wire_one(backend, f, pts, wk, color, comment):
-	var id = backend.add_wire(pts, wk, color, comment)
+	var id = backend.add_wire(pts, wk, color, 0)
 	if id == null or int(id) < 0:
 		return {"ok": false, "reason": "add_wire", "error": "add_wire failed (endpoint not on a pin?)"}
 	var wid = int(id)
@@ -817,6 +826,24 @@ func _cmd_wire(op):
 		r["points"] = pts.size()
 	return _res(op, r)
 
+# Deleting on a COMPLETED level is allowed by the backend for wires but refused
+# for components, so a "clear" there silently erases wires and keeps the parts -
+# exactly how a finished sandbox board got damaged once.  Require force=true.
+func _guard_complete(op, what):
+	var b = _o("backend")
+	var g = _o("g")
+	if b == null or g == null:
+		return null
+	var lv = g.get("level")
+	if lv == null:
+		return null
+	if b.is_complete(str(lv.name)) != true:
+		return null
+	if op.get("force", false) == true:
+		return null
+	return {"ok": false, "error": "%s on a completed level is permanent; pass force=true to allow it" % what,
+		"level": str(lv.name), "hint": "open an unfinished level, or set force=true"}
+
 func _cmd_delete(op):
 	if op.has("ids"):
 		return _cmd_delete_ids(op)
@@ -831,6 +858,9 @@ func _cmd_delete(op):
 	return _res(op, r)
 
 func _cmd_delete_ids(op):
+	var blocked = _guard_complete(op, "delete")
+	if blocked != null:
+		return blocked
 	# NOTE: never call backend.get_component(id) for an id that may be gone -
 	# the Nim side raises KeyError and the process dies.  Positions come from
 	# get_current_schematic() instead.
@@ -884,6 +914,9 @@ func _raw_delete(point):
 	return {"ok": r[0] == true, "components": _jsonify(r[1]), "wires": _jsonify(r[2])}
 
 func _cmd_clear(op):
+	var blocked = _guard_complete(op, "clear")
+	if blocked != null:
+		return blocked
 	var backend = _o("backend")
 	var mine = 0
 	for i in range(400):

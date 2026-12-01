@@ -323,3 +323,17 @@ python tools/tccmd.py save
 - **颜色**：`color` 合法范围 `0..11`；越界立即返回 `{"ok":false,"error":"color must be 0..11"}`，不再静默产生「看不见但通着」的线。
 - **多行脚本**：`tc.game('script', code='...')` 或插件 `tc_eval{code}`；代码以 `func run(ctx)` 执行，`ctx` 是桥节点（`ctx._o("backend")`、`ctx._board()`、`ctx._jsonify(x)`）。
 - **客户端**：`tc.py` 现在每个请求带 uuid 并严格匹配响应 id，彻底消除「读到上一条 `res.json`」的错乱（这也是之前 `wire` 看起来时不生效的原因之一）。
+
+### 颜色读回为 0 的真因（补充）
+
+`schematic` 里一条线的布局是 **`[kind, points, color, error_state, comment]`**（`src/gd/main_scripts/input.gd` 的 `update_wires` 就是按这个顺序读的）。
+写入一直是对的（`backend.add_wire(path, kind, color, error_state)` 把颜色存到 index 2），但 `board` 之前把 **`w[0]`（kind）当成 color** 报出来，所以读回永远是 0。
+现在 `board` 的每根线返回 `{id, kind, points, color, error_state, comment}`；实测你那块沙盒的 60 根线颜色分布是 `9×15, 0×15, 8×12, 7×8, 5×5, 10×4, 1×1`，说明颜色本来就存住了。
+
+### 新增安全护栏
+
+`clear` / `delete` / `delete_ids` 在**已通关关卡**上默认拒绝执行：
+```json
+{"ok": false, "error": "clear on a completed level is permanent; pass force=true to allow it"}
+```
+原因：后端在已通关关卡上会拒绝删组件、却**允许删线**，于是 `clear` 会静默把线全删掉而组件还在。确实要清空就显式传 `force=true`。
