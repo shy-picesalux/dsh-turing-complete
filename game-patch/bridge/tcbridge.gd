@@ -30,6 +30,19 @@ func _ready():
 	var d = Directory.new()
 	d.make_dir_recursive(BDIR)
 	_log("ready pid=%d engine=%s" % [OS.get_process_id(), Engine.get_version_info().string])
+	# Two marker files so external tools never have to guess the bridge folder or
+	# when the bridge is usable:
+	#   WHERE  -> absolute bridge directory
+	#   ready  -> "<pid> <unix_seconds>", written only once _process runs
+	_atomic_write(BDIR + "/WHERE", BDIR)
+	# The markers must not claim "ready" here: at this point the game scene is
+	# still building and a command arriving now can crash the backend.  `ready`
+	# is published from _process once the level/backend nodes exist.
+	for stale in ["ready", "busy", "cmd.json", "res.json"]:
+		var sp = BDIR + "/" + stale
+		if Directory.new().file_exists(sp):
+			Directory.new().remove(sp)
+	_started_ms = OS.get_ticks_msec()
 	set_process(true)
 
 var cam_pos = null
@@ -46,6 +59,7 @@ func _apply_cam():
 		c.zoom = cam_zoom
 
 func _process(delta):
+	_publish_ready()
 	_apply_cam()
 	_acc += delta
 	if _acc < POLL:
@@ -54,6 +68,38 @@ func _process(delta):
 	_poll()
 
 var _last_id = ""
+
+func _atomic_write(path, text):
+	# Plain write: on Windows rename-over-existing fails often enough (file
+	# still mapped by a reader) that the marker files would silently go stale.
+	# These files are tiny and rewritten once per request, so a direct write is
+	# good enough; readers retry on parse errors.
+	var f = File.new()
+	if f.open(path, File.WRITE) != OK:
+		return false
+	f.store_string(text)
+	f.close()
+	return true
+
+var _started_ms = 0
+var _ready_done = false
+
+func _publish_ready():
+	if _ready_done:
+		return
+	# Wait until the scene tree is usable: the backend singleton and the current
+	# level must both exist, and the engine must have run for a while.
+	if OS.get_ticks_msec() - _started_ms < 4000:
+		return
+	var backend = _o("backend")
+	var g = _o("g")
+	if backend == null or g == null:
+		return
+	if g.get("level") == null:
+		return
+	_ready_done = true
+	_atomic_write(BDIR + "/ready", "%d %d" % [OS.get_process_id(), OS.get_unix_time()])
+	_log("published ready pid=%d" % OS.get_process_id())
 
 func _poll():
 	var f = File.new()
@@ -76,8 +122,12 @@ func _poll():
 	_last_id = rid
 	Directory.new().remove(CMD)
 	_log("cmd bytes=%d id=%s" % [txt.length(), rid])
+	# busy.json lets a client distinguish "the game is stuck inside one command"
+	# from "the game is dead" when a request times out.
+	_atomic_write(BDIR + "/busy", JSON.print({"pid": OS.get_process_id(), "id": rid, "cmd": txt.strip_edges().substr(0, 120), "msec": OS.get_ticks_msec()}, ""))
 	var res = _handle(txt)
 	_write(res)
+	Directory.new().remove(BDIR + "/busy")
 
 func _write(data):
 	var tmp = RES + ".tmp"
@@ -443,6 +493,7 @@ func _status():
 	if typeof(sc) == TYPE_ARRAY and sc.size() >= 3:
 		st["components"] = sc[0].size()
 		st["wires"] = sc[1].size()
+	st["bounds"] = _bounds()
 	st["objective"] = _txt(_np("/root/level/dialogue/program_edit/ide/level_objective", "bbcode_text"))
 	st["info"] = _txt(_np("/root/level/level_info", "text"))
 	st["errors"] = _errors()
@@ -454,6 +505,20 @@ func _status():
 				act.append(str(c.name))
 		st["visible"] = act
 	return st
+
+func _bounds():
+	# Each canvas (sandbox / architecture / component factory) has its own hard
+	# coded rectangle; the level node carries it in `size` = [x0, y0, x1, y1].
+	var g = _o("g")
+	if g == null:
+		return {}
+	var lv = g.get("level")
+	if lv == null:
+		return {}
+	var sz = lv.get("size")
+	if typeof(sz) != TYPE_ARRAY or sz.size() < 4:
+		return {}
+	return {"x0": int(sz[0]), "y0": int(sz[1]), "x1": int(sz[2]), "y1": int(sz[3])}
 
 func _levels():
 	var backend = _o("backend")
@@ -505,10 +570,34 @@ func _board():
 				f["points"] = _parr(w[1])
 				f["color"] = w[0]
 			wires.append(f)
+	var names = _custom_names()
+	for c in comps:
+		if c["kind"] == "Custom":
+			var sc2 = backend.get_current_schematic()
+			var cid = 0
+			for k in sc2[0].keys():
+				if int(k) == int(c["id"]) and sc2[0][k].size() > 4:
+					cid = int(sc2[0][k][4])
+			c["custom_id"] = str(cid)
+			if names.has(str(cid)):
+				c["custom_name"] = names[str(cid)]
 	var out = {}
 	out["level"] = _status()["level"]
 	out["components"] = comps
 	out["wires"] = wires
+	return out
+
+func _custom_names():
+	# uuid -> display name for the player's own components
+	var backend = _o("backend")
+	var out = {}
+	var lst = backend.get_custom_components()
+	if typeof(lst) == TYPE_ARRAY:
+		for e in lst:
+			if typeof(e) == TYPE_ARRAY and e.size() >= 2:
+				out[str(int(e[1]) if typeof(e[1]) == TYPE_INT else e[1])] = str(e[0])
+			elif typeof(e) == TYPE_DICTIONARY:
+				out[str(e.get("id", ""))] = str(e.get("name", ""))
 	return out
 
 func _res(op, d):
@@ -539,11 +628,21 @@ func _pin_list(c, pn):
 func _pins():
 	var g = _o("g")
 	var comps = g.get("components")
+	# Only components that are really on the current board: g.components also
+	# holds the campaign map nodes (LevelGate, coordinates x20) which used to
+	# pollute this list and produce absurd pin coordinates.
+	var live = {}
+	var sc = _o("backend").get_current_schematic()
+	if typeof(sc) == TYPE_ARRAY and sc.size() > 0:
+		for k in sc[0].keys():
+			live[int(k)] = true
 	var out = []
 	if typeof(comps) == TYPE_DICTIONARY:
 		for k in comps.keys():
 			var c = comps[k]
 			if c == null:
+				continue
+			if int(k) != 0 and not live.has(int(k)):
 				continue
 			var e = {}
 			e["id"] = int(k)
@@ -564,39 +663,34 @@ func _cmd_open(op):
 	_o("f").load_level(lvl, str(op.get("schematic", "")))
 	return {"ok": true, "status": _status()}
 
-func _cmd_place(op):
-	var backend = _o("backend")
-	var g = _o("g")
-	var f = _o("f")
-	var kind = str(op.get("kind", ""))
-	if kind == "":
-		return {"ok": false, "error": "kind required"}
-	var pos = _pa(op.get("pos", [0, 0]))
-	var rot = int(op.get("rot", 0))
-	var custom = op.get("custom_id", 0)
-	if typeof(custom) != TYPE_INT:
-		custom = 0
-	var dev = g.get("LEVEL_DEV_MODE") == true
-	var camp = g.get("is_campaign") == true
-	var okp = backend.can_place_components(dev, [[kind, custom, pos, rot]], camp)
+func _uid(value):
+	# Component uuids exceed 2^53, so JSON numbers lose precision.  Callers may
+	# pass the id as a string ("5504552237293418089") and we convert it here.
+	if typeof(value) == TYPE_STRING:
+		return int(value)
+	if typeof(value) == TYPE_REAL:
+		return int(round(value))
+	if typeof(value) == TYPE_INT:
+		return int(value)
+	return 0
+
+func _place_one(backend, g, f, kind, pos, rot, custom, dev):
+	var b = _bounds()
+	if b.size() > 0 and (pos[0] < b["x0"] or pos[0] > b["x1"] or pos[1] < b["y0"] or pos[1] > b["y1"]):
+		return {"ok": false, "reason": "out_of_bounds", "error": "out of bounds: " + str(pos), "bounds": b}
+	var okp = backend.can_place_components(dev, [[kind, custom, pos, rot]], g.get("is_campaign") == true)
+	if okp == false and dev:
+		g.set("LEVEL_DEV_MODE", true)
+		g.set("is_campaign", false)
+		okp = backend.can_place_components(true, [[kind, custom, pos, rot]], false)
 	if okp == false:
-		# A finished level is read-only in campaign mode.  For experiments the
-		# caller can ask for dev semantics, which the game honours by editing the
-		# board exactly like a playground.
-		if op.get("dev", false) == true:
-			g.set("LEVEL_DEV_MODE", true)
-			g.set("is_campaign", false)
-			dev = true
-			camp = false
-			okp = backend.can_place_components(true, [[kind, custom, pos, rot]], false)
-	if okp == false:
-		return {"ok": false, "error": "cannot place " + kind + " at " + str(pos), "budget": _budget()}
+		return {"ok": false, "reason": "cannot_place", "error": "cannot place " + kind + " at " + str(pos), "budget": _budget()}
 	var id = backend.add_component(kind, pos, rot, custom, "")
 	if id == null:
-		return {"ok": false, "error": "add_component failed"}
+		return {"ok": false, "reason": "add_component", "error": "add_component returned null"}
 	var cid = int(id)
 	if cid < 0:
-		return {"ok": false, "error": "add_component returned " + str(cid)}
+		return {"ok": false, "reason": "add_component", "error": "add_component returned " + str(cid)}
 	f.update_gate_score()
 	var ui = _ui_node()
 	if ui != null:
@@ -610,25 +704,26 @@ func _cmd_place(op):
 	f.refresh_state_ui()
 	if inp != null:
 		inp.on_change_after_backend_update()
-	return _res(op, {"ok": true, "id": cid})
+	return {"ok": true, "id": cid}
 
-func _cmd_wire(op):
+func _cmd_place(op):
 	var backend = _o("backend")
+	var g = _o("g")
 	var f = _o("f")
-	var raw = op.get("points", [])
-	var pts = _parr(raw)
-	if pts.size() < 2:
-		return {"ok": false, "error": "need at least 2 points"}
-	if pts.size() > 120:
-		return {"ok": false, "error": "too many points (max 120)", "points": pts.size()}
-	var wk = int(op.get("wire_kind", 0))
-	var color = int(op.get("color", 0))
-	var comment = str(op.get("comment", ""))
+	var dev = g.get("LEVEL_DEV_MODE") == true or op.get("dev", false) == true
+	var kind = str(op.get("kind", ""))
+	if kind == "":
+		return {"ok": false, "error": "kind required"}
+	if dev:
+		g.set("LEVEL_DEV_MODE", true)
+	return _place_one(backend, g, f, kind, _pa(op.get("pos", [0, 0])), int(op.get("rot", 0)), _uid(op.get("custom_id", 0)), dev)
+
+func _wire_one(backend, f, pts, wk, color, comment):
 	var id = backend.add_wire(pts, wk, color, comment)
 	if id == null or int(id) < 0:
-		return {"ok": false, "error": "add_wire failed"}
+		return {"ok": false, "reason": "add_wire", "error": "add_wire failed (endpoint not on a pin?)"}
 	var wid = int(id)
-	f.add_wire(wid, _path(raw), wk, color, 0, comment)
+	f.add_wire(wid, _path(pts), wk, color, 0, comment)
 	# commit_board_change returns the wire ids whose render/drone paths must be
 	# rebuilt; skipping this kills the process about a second later.
 	var upd = backend.commit_board_change([], [wid])
@@ -642,7 +737,42 @@ func _cmd_wire(op):
 	f.refresh_state_ui()
 	if inp != null:
 		inp.on_change_after_backend_update()
-	return _res(op, {"ok": true, "id": wid})
+	# Endpoints are only electrically connected when they sit on a pin cell; the
+	# backend happily stores a dangling wire, so report both facts separately.
+	var ends = 0
+	var cells = _pin_cells()
+	if pts.size() >= 2:
+		for cell in [pts[0], pts[pts.size() - 1]]:
+			if cells.has(str(cell[0]) + "," + str(cell[1])):
+				ends += 1
+	# The backend silently drops a wire whose endpoint is not a pin cell, so the
+	# call looks successful while nothing was created.  Verify it is really in
+	# the schematic and report it.
+	var sc = backend.get_current_schematic()
+	var created = false
+	var stored = 0
+	if typeof(sc) == TYPE_ARRAY and sc.size() > 1:
+		for k in sc[1].keys():
+			if int(str(k)) == wid:
+				created = true
+				var wv = sc[1][k]
+				if typeof(wv) == TYPE_ARRAY and wv.size() > 1 and typeof(wv[1]) == TYPE_ARRAY:
+					stored = wv[1].size()
+	if not created:
+		return {"ok": false, "id": wid, "created": false, "reason": "not_stored",
+			"error": "wire was not stored: an endpoint is probably not on a pin"}
+	return {"ok": true, "id": wid, "created": true, "sent": pts.size(), "stored": stored,
+		"connected_ends": ends, "connected": ends > 0}
+
+func _cmd_wire(op):
+	var raw = op.get("points", [])
+	var pts = _parr(raw)
+	if pts.size() < 2:
+		return {"ok": false, "error": "need at least 2 points"}
+	if pts.size() > 120:
+		return {"ok": false, "error": "too many points (max 120)", "points": pts.size()}
+	var r = _wire_one(_o("backend"), _o("f"), pts, int(op.get("wire_kind", 0)), int(op.get("color", 0)), str(op.get("comment", "")))
+	return _res(op, r)
 
 func _cmd_delete(op):
 	if op.has("ids"):
@@ -908,6 +1038,106 @@ func _copy_tree(src, dst):
 	d.list_dir_end()
 	return OK
 
+func _pin_cells():
+	# g.components positions are in PIXELS while pin offsets are in grid cells, so
+	# pin cells must be derived from the board (grid) positions, not from _pins().
+	var pins = _pins()
+	var pos = {}
+	for c in _board()["components"]:
+		pos[str(c["id"])] = c["pos"]
+	var cells = {}
+	for p in pins:
+		var base = pos.get(str(p["id"]), null)
+		if base == null:
+			continue
+		for side in ["in", "out"]:
+			for e in p[side]:
+				if not e.has("pos"):
+					continue
+				cells[str(base[0] + e["pos"][0]) + "," + str(base[1] + e["pos"][1])] = str(p["id"]) + ":" + side + ":" + str(e["i"])
+	return cells
+
+func _cmd_ensure(op):
+	# Idempotent "make this level current": load_level alone can be undone by the
+	# game's own boot flow, so verify and retry a few times.
+	var lvl = str(op.get("level", ""))
+	if lvl == "":
+		return {"ok": false, "error": "level required"}
+	var sch = str(op.get("schematic", ""))
+	for _i in range(int(op.get("tries", 3))):
+		var cur = _status()
+		if cur.get("level") == lvl and (sch == "" or cur.get("schematic") == sch):
+			_hide_title()
+			return {"ok": true, "entered": true, "already": true, "status": cur}
+		_hide_title()
+		_o("f").load_level(lvl, sch)
+		var now = _status()
+		if now.get("level") == lvl:
+			return {"ok": true, "entered": true, "already": false, "status": now}
+	return {"ok": false, "entered": false, "error": "level did not switch", "status": _status()}
+
+func _cmd_getcomp(op):
+	# backend.get_component(<deleted id>) raises a Nim KeyError that kills the
+	# process, so look the id up in the schematic first.
+	var backend = _o("backend")
+	var sc = backend.get_current_schematic()
+	var want = int(op.get("id", -1))
+	for k in sc[0].keys():
+		if int(str(k)) == want:
+			return {"ok": true, "component": _jsonify(backend.get_component(want))}
+	return {"ok": false, "error": "no component " + str(want)}
+
+func _cmd_netlist(op):
+	# Group wires into electrical nets by shared cells and report which pins each
+	# net touches.  Endpoints that hit no pin are reported as dangling.
+	var b = _board()
+	var pins = _pins()
+	var pinmap = _pin_cells()
+	var byid = {}
+	var cell2wires = {}
+	for w in b["wires"]:
+		byid[str(w["id"])] = w
+		for pt in w.get("points", []):
+			var key = str(pt[0]) + "," + str(pt[1])
+			if not cell2wires.has(key):
+				cell2wires[key] = []
+			cell2wires[key].append(w["id"])
+	var seen = {}
+	var nets = []
+	var dangling = 0
+	for w in b["wires"]:
+		var wid = w["id"]
+		if seen.has(str(wid)):
+			continue
+		var stack = [wid]
+		var group = []
+		seen[str(wid)] = true
+		while stack.size() > 0:
+			var cur = stack.pop_back()
+			group.append(cur)
+			var cw = byid[str(cur)]
+			for pt in cw.get("points", []):
+				var key = str(pt[0]) + "," + str(pt[1])
+				for other in cell2wires.get(key, []):
+					if not seen.has(str(other)):
+						seen[str(other)] = true
+						stack.append(other)
+		var touched = []
+		for gid in group:
+			var cw = byid[str(gid)]
+			var pts = cw.get("points", [])
+			if pts.size() == 0:
+				continue
+			for cell in [pts[0], pts[pts.size() - 1]]:
+				var key = str(cell[0]) + "," + str(cell[1])
+				if pinmap.has(key):
+					if not touched.has(pinmap[key]):
+						touched.append(pinmap[key])
+				else:
+					dangling += 1
+		nets.append({"wires": group, "pins": touched})
+	return {"ok": true, "nets": nets, "net_count": nets.size(), "dangling_ends": dangling}
+
 func _cmd(op):
 	var name = str(op.get("cmd", ""))
 	if name == "status":
@@ -920,6 +1150,12 @@ func _cmd(op):
 		return {"ok": true, "board": _board()}
 	elif name == "pins":
 		return {"ok": true, "pins": _pins()}
+	elif name == "ensure":
+		return _cmd_ensure(op)
+	elif name == "netlist":
+		return _cmd_netlist(op)
+	elif name == "getcomp":
+		return _cmd_getcomp(op)
 	elif name == "budget":
 		return {"ok": true, "budget": _budget()}
 	elif name == "place":

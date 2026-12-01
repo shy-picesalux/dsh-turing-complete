@@ -41,6 +41,7 @@ turing-complete/
 │   ├── tccmd_client.py     # 不装插件也能用的命令行客户端
 │   └── solve_not_gate.py   # 完整示例：自动搭出非门并跑通关（需要一个未完成的门级关卡）
 ├── docs/DETAIL.md          # 工具/命令细节
+├── docs/ISSUES.md          # 已知问题全清单 + 修复状态（实测记录）
 ├── LICENSE
 └── README.md
 ```
