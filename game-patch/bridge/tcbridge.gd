@@ -1,0 +1,957 @@
+extends Node
+# Turing Complete external control bridge.
+# Polls <bridge dir>/cmd.json for a request, executes it inside the running game
+# and writes <bridge dir>/res.json with the result.
+#
+# The bridge dir defaults to "<user data dir>/tcbridge" so no absolute path is
+# baked into the build; a TC_BRIDGE environment variable overrides it (used by
+# the development launcher for isolated copies).
+
+var BDIR = ""
+var CMD = ""
+var RES = ""
+var LOG = ""
+const POLL = 0.05
+
+var _acc = 0.0
+var _seq = 0
+
+func _ready():
+	BDIR = OS.get_environment("TC_BRIDGE")
+	if BDIR == "":
+		BDIR = OS.get_user_data_dir() + "/tcbridge"
+	CMD = BDIR + "/cmd.json"
+	RES = BDIR + "/res.json"
+	LOG = BDIR + "/tcbridge.log"
+	pause_mode = Node.PAUSE_MODE_PROCESS
+	if get_parent() != null and get_parent() != get_tree().get_root():
+		get_parent().remove_child(self)
+		get_tree().get_root().add_child(self)
+	var d = Directory.new()
+	d.make_dir_recursive(BDIR)
+	_log("ready pid=%d engine=%s" % [OS.get_process_id(), Engine.get_version_info().string])
+	set_process(true)
+
+var cam_pos = null
+var cam_zoom = null
+
+func _apply_cam():
+	if cam_pos == null:
+		return
+	var c = get_node_or_null("/root/level/camera")
+	if c == null:
+		return
+	c.position = cam_pos
+	if cam_zoom != null:
+		c.zoom = cam_zoom
+
+func _process(delta):
+	_apply_cam()
+	_acc += delta
+	if _acc < POLL:
+		return
+	_acc = 0.0
+	_poll()
+
+var _last_id = ""
+
+func _poll():
+	var f = File.new()
+	if not f.file_exists(CMD):
+		return
+	if f.open(CMD, File.READ) != OK:
+		return
+	var txt = f.get_as_text()
+	f.close()
+	# On Windows the client may still hold the file for a few milliseconds, so
+	# removal can fail and the very same request would be executed again.  Every
+	# request carries a unique id, which makes de-duplication safe.
+	var parsed = JSON.parse(txt)
+	var rid = ""
+	if parsed.error == OK and typeof(parsed.result) == TYPE_DICTIONARY:
+		rid = str(parsed.result.get("id", ""))
+	if rid != "" and rid == _last_id:
+		Directory.new().remove(CMD)
+		return
+	_last_id = rid
+	Directory.new().remove(CMD)
+	_log("cmd bytes=%d id=%s" % [txt.length(), rid])
+	var res = _handle(txt)
+	_write(res)
+
+func _write(data):
+	var tmp = RES + ".tmp"
+	var f = File.new()
+	if f.open(tmp, File.WRITE) != OK:
+		_log("cannot write result")
+		return
+	f.store_string(JSON.print(data, ""))
+	f.close()
+	var dd = Directory.new()
+	for _i in range(6):
+		if not dd.file_exists(RES):
+			break
+		if dd.remove(RES) == OK:
+			break
+		OS.delay_msec(5)
+	for _i in range(6):
+		if dd.rename(tmp, RES) == OK:
+			return
+		OS.delay_msec(5)
+	_log("cannot rename result")
+
+func _log(msg):
+	_seq += 1
+	var f = File.new()
+	if f.open(LOG, File.READ_WRITE) != OK:
+		f.open(LOG, File.WRITE)
+	else:
+		f.seek_end()
+	f.store_line("%d %s" % [OS.get_ticks_msec(), msg])
+	f.close()
+
+func _handle(txt):
+	var p = JSON.parse(txt)
+	if p.error != OK:
+		return {"ok": false, "error": "bad json: " + str(p.error) + " at " + str(p.error_line), "raw": txt}
+	var req = p.result
+	if typeof(req) != TYPE_DICTIONARY:
+		return {"ok": false, "error": "request must be an object"}
+	var ops = []
+	if req.has("ops"):
+		ops = req["ops"]
+	else:
+		ops = [req]
+	var out = []
+	for op in ops:
+		out.append(_run_op(op))
+	return {"ok": true, "id": req.get("id", ""), "results": out}
+
+func _run_op(op):
+	var kind = str(op.get("op", "eval"))
+	if kind == "eval":
+		return _eval(str(op.get("expr", "")), op)
+	elif kind == "call":
+		return _call(op)
+	elif kind == "cmd":
+		return _cmd(op)
+	elif kind == "quit":
+		get_tree().quit()
+		return {"ok": true, "exited": true}
+	else:
+		return {"ok": false, "error": "unknown op " + kind}
+
+func _objects():
+	var o = {}
+	o["backend"] = get_node_or_null("/root/backend")
+	o["g"] = get_node_or_null("/root/g")
+	o["f"] = get_node_or_null("/root/f")
+	o["arch"] = get_node_or_null("/root/arch")
+	o["tree"] = get_tree()
+	o["root"] = get_tree().get_root()
+	o["tcb"] = self
+	return o
+
+func _eval(expr, op):
+	var objs = _objects()
+	var names = []
+	var vals = []
+	for k in objs.keys():
+		if objs[k] == null:
+			continue
+		names.append(k)
+		vals.append(objs[k])
+	if op.has("inputs") and typeof(op["inputs"]) == TYPE_DICTIONARY:
+		for k in op["inputs"].keys():
+			names.append(str(k))
+			vals.append(_decode(op["inputs"][k]))
+	# NOTE: never call e.free() on an Expression - it is a Reference and freeing
+	# it crashes the engine with "Condition !_p is true (Dictionary::_unref)".
+	var e = Expression.new()
+	var err = e.parse(expr, PoolStringArray(names))
+	if err != OK:
+		var msg = e.get_error_text()
+		return {"ok": false, "error": "parse %d: %s" % [err, msg], "expr": expr}
+	var t0 = OS.get_ticks_msec()
+	var r = e.execute(vals, self, true)
+	var dt = OS.get_ticks_msec() - t0
+	var failed = e.has_execute_failed()
+	var msg2 = e.get_error_text()
+	if failed:
+		return {"ok": false, "error": "exec: " + msg2, "expr": expr, "ms": dt}
+	return {"ok": true, "expr": expr, "ms": dt, "value": _jsonify(r), "type": typeof(r)}
+
+func _call(op):
+	var objs = _objects()
+	var target = str(op.get("target", "backend"))
+	if not objs.has(target) or objs[target] == null:
+		return {"ok": false, "error": "no target " + target}
+	var obj = objs[target]
+	var method = str(op.get("method", ""))
+	var args = []
+	if op.has("args"):
+		args = _decode(op["args"])
+	if not obj.has_method(method):
+		return {"ok": false, "error": "no method %s.%s" % [target, method]}
+	var t0 = OS.get_ticks_msec()
+	var r = obj.callv(method, args)
+	var dt = OS.get_ticks_msec() - t0
+	return {"ok": true, "target": target, "method": method, "ms": dt, "value": _jsonify(r), "type": typeof(r)}
+
+# ---- helpers callable from expressions ----
+
+func _resolve(t):
+	if typeof(t) == TYPE_OBJECT:
+		return t
+	var s = str(t)
+	if s.begins_with("/"):
+		return get_node_or_null(s)
+	return get_node_or_null("/root/" + s)
+
+func prop(target, name):
+	var n = _resolve(target)
+	if n == null:
+		return null
+	return _jsonify(n.get(name))
+
+func setprop(target, name, value):
+	var n = _resolve(target)
+	if n == null:
+		return false
+	n.set(name, _decode(value))
+	return true
+
+func props(target, filter):
+	var n = _resolve(target)
+	if n == null:
+		return {}
+	var out = {}
+	for p in n.get_property_list():
+		var nm = str(p.get("name"))
+		if str(filter) != "" and nm.find(str(filter)) < 0:
+			continue
+		out[nm] = _jsonify(n.get(nm))
+	return out
+
+func methods(target, filter):
+	var n = _resolve(target)
+	if n == null:
+		return []
+	var out = []
+	for m in n.get_method_list():
+		var nm = str(m.get("name"))
+		if str(filter) != "" and nm.find(str(filter)) < 0:
+			continue
+		out.append(nm)
+	return out
+
+func ping():
+	return {"pong": OS.get_ticks_msec(), "pid": OS.get_process_id()}
+
+func info():
+	var o = _objects()
+	var d = {}
+	for k in o.keys():
+		if o[k] == null:
+			d[k] = null
+		elif typeof(o[k]) == TYPE_OBJECT:
+			d[k] = str(o[k]) if not (o[k] is Node) else str(o[k].get_path())
+		else:
+			d[k] = str(o[k])
+	d["scene"] = str(get_tree().get_current_scene())
+	return d
+
+func has_methods(target, text):
+	var o = _objects()
+	if not o.has(target) or o[target] == null:
+		return []
+	var res = []
+	for m in o[target].get_method_list():
+		if str(m["name"]).find(text) >= 0:
+			res.append(m["name"])
+	return res
+
+func args_for(target, method):
+	var o = _objects()
+	if not o.has(target) or o[target] == null:
+		return {}
+	for m in o[target].get_method_list():
+		if str(m["name"]) == method:
+			return m
+	return {}
+
+func stringify(v):
+	return str(v)
+
+func _decode(v):
+	if typeof(v) == TYPE_ARRAY:
+		var a = []
+		for x in v:
+			a.append(_decode(x))
+		return a
+	if typeof(v) == TYPE_DICTIONARY:
+		if v.has("__int"):
+			return int(v["__int"])
+		if v.has("__float"):
+			return float(v["__float"])
+		if v.has("__str"):
+			return str(v["__str"])
+		if v.has("__vec2"):
+			return Vector2(float(v["__vec2"][0]), float(v["__vec2"][1]))
+		if v.has("__null"):
+			return null
+		var d = {}
+		for k in v.keys():
+			d[str(k)] = _decode(v[k])
+		return d
+	return v
+
+func _jsonify(v):
+	var t = typeof(v)
+	if t == TYPE_NIL or t == TYPE_BOOL or t == TYPE_INT or t == TYPE_REAL or t == TYPE_STRING:
+		return v
+	if t == 19 or t == 20 or t == 21 or t == 22 or t == 23 or t == 24 or t == 25 or t == 26:
+		var a = []
+		for x in v:
+			a.append(_jsonify(x))
+		return a
+	if t == TYPE_DICTIONARY:
+		var d = {}
+		for k in v.keys():
+			d[str(k)] = _jsonify(v[k])
+		return d
+	if t == TYPE_VECTOR2:
+		return {"__vec2": [v.x, v.y]}
+	if t == TYPE_VECTOR3:
+		return {"__vec3": [v.x, v.y, v.z]}
+	if t == TYPE_RECT2:
+		return {"__rect2": [v.position.x, v.position.y, v.size.x, v.size.y]}
+	if t == TYPE_COLOR:
+		return {"__color": [v.r, v.g, v.b, v.a]}
+	if t == 24:
+		var a2 = []
+		for x in v:
+			a2.append({"__vec2": [x.x, x.y]})
+		return a2
+	if t == 20:
+		var s = ""
+		for b in v:
+			s += char(b)
+		return {"__bytes_len": v.size(), "__str": s}
+	if v is Node:
+		return {"__node": str(v.get_path()), "class": v.get_class()}
+	return {"__obj": str(v), "class": v.get_class() if v is Object else "?"}
+
+# ================= high level game commands =================
+#
+# NOTE on calling into the Nim backend from GDScript: Vector2 arguments crash
+# the game ("Index p_index = 0 is out of bounds") when passed as Vector2
+# Variants; pass [x, y] arrays instead. GDScript-side game APIs
+# (f.*, input.*) still want real Vector2.
+
+func _o(n):
+	return get_node_or_null("/root/" + n)
+
+func _nd(p):
+	return get_node_or_null(p)
+
+func _np(p, pn, dflt = null):
+	var n = get_node_or_null(p)
+	if n == null:
+		return dflt
+	var v = n.get(pn)
+	if v == null:
+		return dflt
+	return v
+
+func _pa(a):
+	# any point-ish value -> [x, y] integer array (for backend.* calls)
+	if typeof(a) == TYPE_VECTOR2:
+		return [int(a.x), int(a.y)]
+	if (typeof(a) == TYPE_ARRAY) and a.size() >= 2:
+		return [int(a[0]), int(a[1])]
+	return [0, 0]
+
+func _v2(a):
+	if typeof(a) == TYPE_VECTOR2:
+		return a
+	if typeof(a) == TYPE_ARRAY and a.size() >= 2:
+		return Vector2(int(a[0]), int(a[1]))
+	return Vector2(0, 0)
+
+func _path(a):
+	# point list -> PoolVector2Array (for f.* / input.* GDScript calls)
+	var p = PoolVector2Array()
+	if typeof(a) == TYPE_ARRAY:
+		for x in a:
+			p.append(_v2(x))
+	return p
+
+func _parr(a):
+	# point list -> Array of [x,y] (for backend.* calls)
+	var p = []
+	if typeof(a) == TYPE_ARRAY:
+		for x in a:
+			p.append(_pa(x))
+	return p
+
+func _txt(v):
+	if v == null:
+		return ""
+	return str(v)
+
+func _input_node():
+	return _nd("/root/level/camera/input")
+
+func _ui_node():
+	return _nd("/root/level/camera/ui")
+
+func _levels_node():
+	return _nd("/root/level/levels")
+
+func _errors():
+	var out = []
+	var em = _np("/root/level/levels", "error_messages")
+	if typeof(em) == TYPE_DICTIONARY:
+		for k in em.keys():
+			out.append(str(k) + "=" + _txt(em[k]))
+	return out
+
+func _status():
+	var g = _o("g")
+	var backend = _o("backend")
+	var st = {}
+	var id = ""
+	var lv = g.get("level") if g != null else null
+	if lv != null:
+		id = str(lv.name)
+	st["level"] = id
+	st["title"] = _txt(backend.get_level_title(id))
+	st["complete"] = backend.is_complete(id)
+	st["unlocked"] = backend.is_unlocked(id)
+	st["playground"] = backend.level_is_playground(id)
+	st["tick"] = g.get("tick")
+	var ins = g.get("inputs")
+	st["input_count"] = ins.size() if typeof(ins) == TYPE_ARRAY else 0
+	if typeof(ins) == TYPE_ARRAY:
+		st["inputs"] = _jsonify(ins.slice(0, min(24, ins.size())))
+	st["outputs"] = _jsonify(g.get("outputs"))
+	st["code_level"] = backend.get_loaded_level_code()
+	st["schematic"] = _txt(backend.get_current_schematic_name())
+	st["trials"] = backend.get_level_trials(id)
+	var sc = backend.get_current_schematic()
+	if typeof(sc) == TYPE_ARRAY and sc.size() >= 3:
+		st["components"] = sc[0].size()
+		st["wires"] = sc[1].size()
+	st["objective"] = _txt(_np("/root/level/dialogue/program_edit/ide/level_objective", "bbcode_text"))
+	st["info"] = _txt(_np("/root/level/level_info", "text"))
+	st["errors"] = _errors()
+	var lnode = _levels_node()
+	if lnode != null:
+		var act = []
+		for c in lnode.get_children():
+			if c.get("visible") == true:
+				act.append(str(c.name))
+		st["visible"] = act
+	return st
+
+func _levels():
+	var backend = _o("backend")
+	var data = backend.get_level_data()
+	var out = []
+	var ids = []
+	if typeof(data) == TYPE_DICTIONARY:
+		ids = data.keys()
+	ids.sort()
+	for k in ids:
+		var id = str(k)
+		var e = {}
+		e["id"] = id
+		e["title"] = _txt(backend.get_level_title(id))
+		e["complete"] = backend.is_complete(id)
+		e["unlocked"] = backend.is_unlocked(id)
+		var meta = data[k]
+		if typeof(meta) == TYPE_DICTIONARY and meta.has("unlocks_components"):
+			e["unlocks"] = _jsonify(meta["unlocks_components"])
+		out.append(e)
+	return out
+
+func _budget():
+	var backend = _o("backend")
+	var g = _o("g")
+	var b = backend.get_component_budget(g.get("LEVEL_DEV_MODE") == true, g.get("is_campaign") == true)
+	return _jsonify(b)
+
+func _board():
+	var backend = _o("backend")
+	var sc = backend.get_current_schematic()
+	var comps = []
+	var wires = []
+	if typeof(sc) == TYPE_ARRAY and sc.size() >= 2:
+		for k in sc[0].keys():
+			var c = sc[0][k]
+			var e = {}
+			e["id"] = int(k)
+			e["kind"] = str(c[0])
+			e["pos"] = _pa(c[1])
+			e["rot"] = int(c[2])
+			e["comment"] = _txt(c[5]) if c.size() > 5 else ""
+			comps.append(e)
+		for k in sc[1].keys():
+			var w = sc[1][k]
+			var f = {}
+			f["id"] = int(k)
+			if typeof(w) == TYPE_ARRAY and w.size() >= 2:
+				f["points"] = _parr(w[1])
+				f["color"] = w[0]
+			wires.append(f)
+	var out = {}
+	out["level"] = _status()["level"]
+	out["components"] = comps
+	out["wires"] = wires
+	return out
+
+func _res(op, d):
+	# mutating commands used to return the whole board (~55 KB JSON) on every
+	# call, which made batches of 10+ edits very slow.  The board is now opt-in:
+	# pass board:true when you really need it (or call `board` once at the end).
+	if op.get("board", false) == true:
+		d["board"] = _board()
+	return d
+
+func _pin_list(c, pn):
+	var out = []
+	var pins = c.get(pn)
+	if typeof(pins) == TYPE_ARRAY:
+		for i in range(pins.size()):
+			var pin = pins[i]
+			var e = {"i": i}
+			if pin != null:
+				var pp = pin.get("position")
+				if pp != null:
+					e["pos"] = _pa(pp)
+				var idx = pin.get("pin_index")
+				if idx != null:
+					e["pin_index"] = int(idx)
+			out.append(e)
+	return out
+
+func _pins():
+	var g = _o("g")
+	var comps = g.get("components")
+	var out = []
+	if typeof(comps) == TYPE_DICTIONARY:
+		for k in comps.keys():
+			var c = comps[k]
+			if c == null:
+				continue
+			var e = {}
+			e["id"] = int(k)
+			e["kind"] = _txt(c.get("kind"))
+			var cp = c.get("position")
+			e["pos"] = _pa(cp) if cp != null else [0, 0]
+			e["rot"] = int(c.get("rotation"))
+			e["in"] = _pin_list(c, "input_pins")
+			e["out"] = _pin_list(c, "output_pins")
+			out.append(e)
+	return out
+
+func _cmd_open(op):
+	var lvl = str(op.get("level", ""))
+	if lvl == "":
+		return {"ok": false, "error": "level required"}
+	_hide_title()
+	_o("f").load_level(lvl, str(op.get("schematic", "")))
+	return {"ok": true, "status": _status()}
+
+func _cmd_place(op):
+	var backend = _o("backend")
+	var g = _o("g")
+	var f = _o("f")
+	var kind = str(op.get("kind", ""))
+	if kind == "":
+		return {"ok": false, "error": "kind required"}
+	var pos = _pa(op.get("pos", [0, 0]))
+	var rot = int(op.get("rot", 0))
+	var custom = op.get("custom_id", 0)
+	if typeof(custom) != TYPE_INT:
+		custom = 0
+	var dev = g.get("LEVEL_DEV_MODE") == true
+	var camp = g.get("is_campaign") == true
+	var okp = backend.can_place_components(dev, [[kind, custom, pos, rot]], camp)
+	if okp == false:
+		# A finished level is read-only in campaign mode.  For experiments the
+		# caller can ask for dev semantics, which the game honours by editing the
+		# board exactly like a playground.
+		if op.get("dev", false) == true:
+			g.set("LEVEL_DEV_MODE", true)
+			g.set("is_campaign", false)
+			dev = true
+			camp = false
+			okp = backend.can_place_components(true, [[kind, custom, pos, rot]], false)
+	if okp == false:
+		return {"ok": false, "error": "cannot place " + kind + " at " + str(pos), "budget": _budget()}
+	var id = backend.add_component(kind, pos, rot, custom, "")
+	if id == null:
+		return {"ok": false, "error": "add_component failed"}
+	var cid = int(id)
+	if cid < 0:
+		return {"ok": false, "error": "add_component returned " + str(cid)}
+	f.update_gate_score()
+	var ui = _ui_node()
+	if ui != null:
+		ui.update_component_button_costs()
+	var upd = backend.commit_board_change([cid], [])
+	var inp = _input_node()
+	if inp != null and typeof(upd) == TYPE_ARRAY:
+		for w in upd:
+			inp.update_wires(w)
+	f.init_component(cid)
+	f.refresh_state_ui()
+	if inp != null:
+		inp.on_change_after_backend_update()
+	return _res(op, {"ok": true, "id": cid})
+
+func _cmd_wire(op):
+	var backend = _o("backend")
+	var f = _o("f")
+	var raw = op.get("points", [])
+	var pts = _parr(raw)
+	if pts.size() < 2:
+		return {"ok": false, "error": "need at least 2 points"}
+	if pts.size() > 120:
+		return {"ok": false, "error": "too many points (max 120)", "points": pts.size()}
+	var wk = int(op.get("wire_kind", 0))
+	var color = int(op.get("color", 0))
+	var comment = str(op.get("comment", ""))
+	var id = backend.add_wire(pts, wk, color, comment)
+	if id == null or int(id) < 0:
+		return {"ok": false, "error": "add_wire failed"}
+	var wid = int(id)
+	f.add_wire(wid, _path(raw), wk, color, 0, comment)
+	# commit_board_change returns the wire ids whose render/drone paths must be
+	# rebuilt; skipping this kills the process about a second later.
+	var upd = backend.commit_board_change([], [wid])
+	var inp = _input_node()
+	if inp != null and typeof(upd) == TYPE_ARRAY:
+		for w in upd:
+			inp.update_wires(int(w))
+	var ui = _ui_node()
+	if ui != null:
+		ui.update_component_button_costs()
+	f.refresh_state_ui()
+	if inp != null:
+		inp.on_change_after_backend_update()
+	return _res(op, {"ok": true, "id": wid})
+
+func _cmd_delete(op):
+	if op.has("ids"):
+		return _cmd_delete_ids(op)
+	if op.has("id"):
+		return _cmd_delete_ids(op)
+	var point = op.get("pos", op.get("point", null))
+	if point == null:
+		return {"ok": false, "error": "pos / id / ids required"}
+	var r = _raw_delete(point)
+	if r.get("ok") != true:
+		return r
+	return _res(op, r)
+
+func _cmd_delete_ids(op):
+	# NOTE: never call backend.get_component(id) for an id that may be gone -
+	# the Nim side raises KeyError and the process dies.  Positions come from
+	# get_current_schematic() instead.
+	var backend = _o("backend")
+	var ids = op.get("ids", op.get("id", []))
+	if typeof(ids) != TYPE_ARRAY:
+		ids = [ids]
+	var gone = []
+	var failed = []
+	for rawid in ids:
+		var cid = int(rawid)
+		var sc = backend.get_current_schematic()
+		if typeof(sc) != TYPE_ARRAY or typeof(sc[0]) != TYPE_DICTIONARY:
+			failed.append(cid)
+			continue
+		# schematic keys may be ints or strings depending on the Nim marshalling
+		var pos = null
+		for k in sc[0].keys():
+			if int(str(k)) == cid:
+				pos = sc[0][k][1]
+				break
+		if pos == null:
+			failed.append(cid)
+			continue
+		var r = _raw_delete(pos)
+		if r.get("ok") == true:
+			gone.append(cid)
+		else:
+			failed.append(cid)
+	return _res(op, {"ok": failed.size() == 0, "deleted": gone, "failed": failed})
+
+func _raw_delete(point):
+	# delete whatever sits on this cell, driven by the backend (no Vector2 leak)
+	var backend = _o("backend")
+	var g = _o("g")
+	var f = _o("f")
+	var dev = g.get("LEVEL_DEV_MODE") == true
+	# NOTE: backend.delete_at_point refuses (returns [false]) when the campaign
+	# flag is true, even on an editable level, so we always pass false here.
+	var r = backend.delete_at_point(_pa(point), dev, false)
+	if typeof(r) != TYPE_ARRAY or r.size() < 3:
+		return {"ok": false, "error": "delete_at_point returned " + str(r)}
+	for cid in r[1]:
+		f.delete_component(int(cid))
+	for wid in r[2]:
+		f.delete_wire(int(wid))
+	backend.finish_delete_dragging()
+	var inp = _input_node()
+	if inp != null:
+		inp.on_change_after_backend_update()
+	return {"ok": r[0] == true, "components": _jsonify(r[1]), "wires": _jsonify(r[2])}
+
+func _cmd_clear(op):
+	var backend = _o("backend")
+	var mine = 0
+	for i in range(400):
+		var sc = backend.get_current_schematic()
+		if typeof(sc) != TYPE_ARRAY or typeof(sc[0]) != TYPE_DICTIONARY or sc[0].size() == 0:
+			break
+		var pick = null
+		for kk in sc[0].keys():
+			if not str(sc[0][kk][0]).begins_with("Level"):
+				pick = kk
+				break
+		if pick == null:
+			break
+		_raw_delete(sc[0][pick][1])
+		mine += 1
+	var wgone = 0
+	for i in range(800):
+		var sc2 = backend.get_current_schematic()
+		if typeof(sc2) != TYPE_ARRAY or typeof(sc2[1]) != TYPE_DICTIONARY or sc2[1].size() == 0:
+			break
+		var ks = sc2[1].keys()
+		var w = sc2[1][ks[0]]
+		if typeof(w) != TYPE_ARRAY or w.size() < 2 or typeof(w[1]) != TYPE_ARRAY or w[1].size() == 0:
+			break
+		_raw_delete(w[1][0])
+		wgone += 1
+	return _res(op, {"ok": true, "deleted": mine, "wires": wgone})
+
+func _cmd_tick(op):
+	var f = _o("f")
+	var silent = op.get("silent", true)
+	if typeof(silent) != TYPE_BOOL:
+		silent = true
+	var mode = int(op.get("mode", 0))
+	var ign = op.get("ignore_breakpoints", true)
+	if typeof(ign) != TYPE_BOOL:
+		ign = true
+	var r = f.tick(silent, mode, ign)
+	return {"ok": true, "result": _result_of(r), "status": _status()}
+
+func _result_of(r):
+	if typeof(r) != TYPE_ARRAY:
+		return r
+	if r.size() == 0:
+		return r
+	return r[3] if r.size() > 3 else r[0]
+
+func _cmd_run(op):
+	var f = _o("f")
+	var silent = op.get("silent", true)
+	if typeof(silent) != TYPE_BOOL:
+		silent = true
+	var mode = int(op.get("mode", 0))
+	var ign = op.get("ignore_breakpoints", true)
+	if typeof(ign) != TYPE_BOOL:
+		ign = true
+	var maxn = int(op.get("max_ticks", 64))
+	if maxn <= 0:
+		maxn = 64
+	var last = null
+	var n = 0
+	while n < maxn:
+		var r = f.tick(silent, mode, ign)
+		n += 1
+		if typeof(r) != TYPE_ARRAY or r.size() == 0:
+			last = null
+			break
+		last = _result_of(r)
+		if last != 1:
+			break
+	return {"ok": true, "ticks": n, "last": last, "status": _status()}
+
+func _cmd_reset(op):
+	var f = _o("f")
+	f.reset_level(true)
+	return {"ok": true, "status": _status()}
+
+func _cmd_complete(op):
+	var lvls = _levels_node()
+	if lvls == null:
+		return {"ok": false, "error": "no levels node"}
+	var fw = op.get("first_win", false)
+	if typeof(fw) != TYPE_BOOL:
+		fw = false
+	lvls.complete(fw, true)
+	return {"ok": true, "status": _status()}
+
+func _cmd_input(op):
+	var g = _o("g")
+	var vals = op.get("values", [])
+	if typeof(vals) != TYPE_ARRAY or vals.size() == 0:
+		return {"ok": false, "error": "values required"}
+	var cur = g.get("inputs")
+	if typeof(cur) != TYPE_ARRAY:
+		cur = []
+	var out = []
+	for i in range(cur.size()):
+		out.append(cur[i])
+	for i in range(vals.size()):
+		var v = vals[i]
+		if typeof(v) == TYPE_DICTIONARY and v.has("index"):
+			var idx = int(v["index"])
+			while out.size() <= idx:
+				out.append(0)
+			out[idx] = int(v["value"])
+		elif i < out.size():
+			out[i] = int(v)
+		else:
+			out.append(int(v))
+	g.set("inputs", out)
+	return {"ok": true, "inputs": _jsonify(out.slice(0, min(24, out.size())))}
+
+# The title screen is a CanvasLayer overlay that keeps covering the board even
+# after a level is loaded, so screenshots would capture the menu instead.
+func _hide_title():
+	var r = get_tree().get_root()
+	var t = r.get_node_or_null("level/title_screen")
+	if t != null and t.has_method("hide_title"):
+		t.hide_title()
+
+func _cmd_shot(op):
+	_hide_title()
+	var img = get_viewport().get_texture().get_data()
+	img.flip_y()
+	var path = str(op.get("path", "D:/deepseek/work1/probe/shot.png"))
+	var err = img.save_png(path)
+	return {"ok": err == OK, "path": path, "err": err}
+
+func _cmd_press(op):
+	var p = str(op.get("path", ""))
+	var n = _nd(p)
+	if n == null:
+		return {"ok": false, "error": "no node " + p}
+	if n.has_method("_pressed"):
+		n._pressed()
+		return {"ok": true, "pressed": p}
+	n.emit_signal("pressed")
+	return {"ok": true, "emitted": p}
+
+func _cmd_cam(op):
+	# force the camera every frame (the game re-centers it in its own _process)
+	if op.get("clear", false) == true:
+		cam_pos = null
+		cam_zoom = null
+	else:
+		cam_pos = _v2(op.get("pos", [0, 0]))
+		if op.has("zoom"):
+			cam_zoom = _v2(op.get("zoom"))
+	var c = get_node_or_null("/root/level/camera")
+	return {"ok": true, "pos": (c.position if c != null else null), "zoom": (c.zoom if c != null else null)}
+
+func _cmd_snapshot(op):
+	# copy the whole user-data `schematics` tree to snapshots/<unix_time>
+	var ud = OS.get_user_data_dir()
+	var src = ud.plus_file("schematics")
+	var d = Directory.new()
+	if not d.dir_exists(src):
+		return {"ok": false, "error": "no schematics dir at " + src}
+	var dst = ud.plus_file("snapshots").plus_file(str(OS.get_unix_time()))
+	var err = _copy_tree(src, dst)
+	return {"ok": err == OK, "path": dst, "err": err}
+
+func _copy_tree(src, dst):
+	var d = Directory.new()
+	var err = d.make_dir_recursive(dst)
+	if err != OK and err != ERR_ALREADY_EXISTS:
+		return err
+	err = d.open(src)
+	if err != OK:
+		return err
+	d.list_dir_begin(true, true)
+	var n = d.get_next()
+	while n != "":
+		var s = src.plus_file(n)
+		var t = dst.plus_file(n)
+		if d.current_is_dir():
+			err = _copy_tree(s, t)
+			if err != OK:
+				d.list_dir_end()
+				return err
+		else:
+			var fi = File.new()
+			if fi.open(s, File.READ) != OK:
+				d.list_dir_end()
+				return ERR_FILE_CANT_READ
+			var data = fi.get_buffer(fi.get_len())
+			fi.close()
+			var fo = File.new()
+			if fo.open(t, File.WRITE) != OK:
+				d.list_dir_end()
+				return ERR_FILE_CANT_WRITE
+			fo.store_buffer(data)
+			fo.close()
+		n = d.get_next()
+	d.list_dir_end()
+	return OK
+
+func _cmd(op):
+	var name = str(op.get("cmd", ""))
+	if name == "status":
+		return {"ok": true, "status": _status()}
+	elif name == "levels":
+		return {"ok": true, "levels": _levels()}
+	elif name == "open":
+		return _cmd_open(op)
+	elif name == "board":
+		return {"ok": true, "board": _board()}
+	elif name == "pins":
+		return {"ok": true, "pins": _pins()}
+	elif name == "budget":
+		return {"ok": true, "budget": _budget()}
+	elif name == "place":
+		return _cmd_place(op)
+	elif name == "wire":
+		return _cmd_wire(op)
+	elif name == "delete":
+		return _cmd_delete(op)
+	elif name == "delete_ids":
+		return _cmd_delete_ids(op)
+	elif name == "cam":
+		return _cmd_cam(op)
+	elif name == "snapshot":
+		return _cmd_snapshot(op)
+	elif name == "clear":
+		return _cmd_clear(op)
+	elif name == "tick":
+		return _cmd_tick(op)
+	elif name == "run":
+		return _cmd_run(op)
+	elif name == "reset":
+		return _cmd_reset(op)
+	elif name == "complete":
+		return _cmd_complete(op)
+	elif name == "input":
+		return _cmd_input(op)
+	elif name == "press":
+		return _cmd_press(op)
+	elif name == "shot":
+		return _cmd_shot(op)
+	elif name == "save":
+		_o("f").save_progress()
+		return {"ok": true}
+	else:
+		return {"ok": false, "error": "unknown cmd " + name}

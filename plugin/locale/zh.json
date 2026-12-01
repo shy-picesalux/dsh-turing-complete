@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Turing Complete 控制",
+    "description": "读取运行中游戏的关卡与电路，放置元件、连线，并反复运行关卡测试直到通关。",
+    "detail": "docs/DETAIL.md"
+  }
+}

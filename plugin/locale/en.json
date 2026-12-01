@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Turing Complete control",
+    "description": "Read the running game's level and circuit, place components, wire them, and run level tests until it is complete.",
+    "detail": "docs/DETAIL.md"
+  }
+}

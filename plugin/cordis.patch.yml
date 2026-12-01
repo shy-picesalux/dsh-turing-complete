@@ -1,0 +1,11 @@
+- insert:
+    - id: turing-complete
+      name: dsh-turing-complete
+      config:
+        # folder that contains "Turing Complete.exe" (leave empty until you set it)
+        gameDir: ""
+        # shared command-file folder; empty means
+        # %APPDATA%/Godot/app_userdata/Turing Complete/tcbridge
+        bridgeDir: ""
+        exe: Turing Complete.exe
+        timeoutMs: 30000
