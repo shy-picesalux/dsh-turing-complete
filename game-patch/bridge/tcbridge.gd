@@ -764,14 +764,57 @@ func _wire_one(backend, f, pts, wk, color, comment):
 	return {"ok": true, "id": wid, "created": true, "sent": pts.size(), "stored": stored,
 		"connected_ends": ends, "connected": ends > 0}
 
+# The backend stores a wire but derives its RENDER path from the point list: a
+# cell-by-cell list yields the full polyline, while a sparse corner list collapses
+# to a single point and the wire stays invisible (only the endpoint dots show).
+func _densify(pts):
+	var out = []
+	for i in range(pts.size()):
+		if i == 0:
+			out.append(pts[0])
+			continue
+		var a = out[out.size() - 1]
+		var b = pts[i]
+		var dx = 0
+		var dy = 0
+		if b[0] > a[0]:
+			dx = 1
+		elif b[0] < a[0]:
+			dx = -1
+		if b[1] > a[1]:
+			dy = 1
+		elif b[1] < a[1]:
+			dy = -1
+		if dx != 0 and dy != 0:
+			return []
+		var c = [a[0], a[1]]
+		while c[0] != b[0] or c[1] != b[1]:
+			c = [c[0] + dx, c[1] + dy]
+			out.append(c)
+			if out.size() > 120:
+				return []
+	return out
+
+const WIRE_COLORS = 12
+
 func _cmd_wire(op):
 	var raw = op.get("points", [])
-	var pts = _parr(raw)
-	if pts.size() < 2:
+	var given = _parr(raw)
+	if given.size() < 2:
 		return {"ok": false, "error": "need at least 2 points"}
+	var pts = _densify(given)
+	if pts.size() == 0:
+		return {"ok": false, "error": "points must be axis-aligned cell steps (no diagonals, max 120 cells)"}
 	if pts.size() > 120:
 		return {"ok": false, "error": "too many points (max 120)", "points": pts.size()}
-	var r = _wire_one(_o("backend"), _o("f"), pts, int(op.get("wire_kind", 0)), int(op.get("color", 0)), str(op.get("comment", "")))
+	var color = int(op.get("color", 0))
+	if color < 0 or color >= WIRE_COLORS:
+		# an out-of-range colour makes f.add_wire die indexing g.pin_textures,
+		# which leaves the wire electrically connected but invisible
+		return {"ok": false, "error": "color must be 0..%d" % (WIRE_COLORS - 1), "color": color}
+	var r = _wire_one(_o("backend"), _o("f"), pts, int(op.get("wire_kind", 0)), color, str(op.get("comment", "")))
+	if typeof(r) == TYPE_DICTIONARY:
+		r["points"] = pts.size()
 	return _res(op, r)
 
 func _cmd_delete(op):
@@ -992,6 +1035,28 @@ func _cmd_cam(op):
 	var c = get_node_or_null("/root/level/camera")
 	return {"ok": true, "pos": (c.position if c != null else null), "zoom": (c.zoom if c != null else null)}
 
+# Run a multi-line GDScript body inside the game.  The body is compiled at
+# runtime, so a syntax error is reported instead of killing the process.
+func _cmd_script(op):
+	var code = str(op.get("code", ""))
+	if code.strip_edges() == "":
+		return {"ok": false, "error": "code required"}
+	var src = "extends Reference\n\nfunc run(ctx):\n"
+	var lines = code.replace("\r\n", "\n").split("\n")
+	for l in lines:
+		src += "\t" + l + "\n"
+	src += "\treturn null\n"
+	var gd = GDScript.new()
+	gd.set_source_code(src)
+	var err = gd.reload()
+	if err != OK:
+		return {"ok": false, "error": "parse error (code %d)" % err, "source": src}
+	if not gd.can_instance():
+		return {"ok": false, "error": "cannot instance script", "source": src}
+	var inst = gd.new()
+	var out = inst.run(self)
+	return {"ok": true, "result": tcb_jsonify(out) if false else _jsonify(out)}
+
 func _cmd_snapshot(op):
 	# copy the whole user-data `schematics` tree to snapshots/<unix_time>
 	var ud = OS.get_user_data_dir()
@@ -1162,6 +1227,8 @@ func _cmd(op):
 		return _cmd_place(op)
 	elif name == "wire":
 		return _cmd_wire(op)
+	elif name == "script":
+		return _cmd_script(op)
 	elif name == "delete":
 		return _cmd_delete(op)
 	elif name == "delete_ids":

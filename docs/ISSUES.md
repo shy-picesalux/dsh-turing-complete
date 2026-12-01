@@ -277,7 +277,7 @@ python tools/tccmd.py save
 | 编号 | 问题 | 处理 |
 |---|---|---|
 | 0-1 / 2.1 | `custom_id` 经 JSON 变 float，>2^53 失效 | ✅ **已修**：`place` 的 `custom_id` 现在接受**字符串**（`"5504552237293418089"`），桥内 `_uid()` 转 int；实测 `tcb._uid("5504…089")` 正确 |
-| 0-2 / 2.2 | 线看不见、`color` 被忽略 | ⚠️ **部分**：`wire` 现在返回 `created / sent / stored / connected_ends / connected`；`color` 仍交给游戏渲染，未验证是否持久化。建议用 `netlist` 自检而不是肉眼/截图 |
+| 0-2 / 2.2 | 线看不见、`color` 被忽略 | ✅ **已修（真因找到）**：`wire` 收到的折线若是「稀疏拐点」，后端算出的 render path 会退化成一个点 → 电线电气上通了但画不出来。现在桥内自动按格补点（densify），实测 `render_path = [[-9,0],[-4,0],[-4,10],[-9,10]]` 并正常显示；颜色取值 **0..11**（≥12 会让 `f.add_wire` 在 `g.pin_textures` 越界中断，线永久不可见），越界会直接报错 |
 | 0-3 / 2.3 | `wire` 静默成功 | ✅ **已修**：建线后回读 schematic，未落盘返回 `{ok:false, reason:"not_stored"}`；端点不在引脚上返回 `connected:false`（线仍在，但提醒你没接上） |
 | 0-4 / 1.1 | 桥目录在 `%APPDATA%` 与工作区之间漂 | ✅ **已修**：桥启动写 `WHERE`（实际目录）、`ready`（pid+时间）、`busy`（正在执行哪条命令）；`tc.py` 自动探测候选目录并读 `WHERE`；`game.py` 永远显式传 `TC_BRIDGE` |
 | 0-5 / 1.4 | 每条命令回 55 KB board | ✅ 已修（上一轮）：board 默认不回，`board=true` 才回；`place`/`wire` 不再夹带 |
@@ -285,7 +285,7 @@ python tools/tccmd.py save
 | 1.3 | 双实例互踢 | ✅ `--start` 先 `stop()` 并等进程真的退出（最多 8 秒） |
 | 1.5 | 没有批量接口 | ✅ **客户端批量**：`tc.place_many(items)` / `tc.wire_many(segments)`。**注意**：桥内一次 tick 连续 commit 两根线会 `NilAccessDefect` 崩游戏，所以批量必须在客户端串行（这就是为什么不放进桥） |
 | 1.6 | 超时不知是否执行 | ✅ 每个请求带 uuid，桥按 id 去重；`wire` 明确回 `created`；`busy` 文件告诉你是「游戏忙」还是「没启动」 |
-| 1.7 | eval 能力窄 | ❌ 未实现 `run_script`（仍是 Expression 单表达式；`OS`/`File` 不可见，`.size()` 代替 `len()`） |
+| 1.7 | eval 能力窄 | ✅ **已修**：新增 `script` 命令 + 插件 `tc_eval` 的 `code` 参数，可在游戏内跑多行 GDScript（`func run(ctx)` 形式，可 `return` 值），语法错误只回 `parse error` 不崩游戏 |
 | 1.8 | 卡死无看门狗 | ⚠️ 有 `busy` 标记 + 超时提示，没有真正的看门狗线程（GDScript 单线程） |
 | 2.4 | delete 只认 pos | ✅ `delete` 现在同时接受 `pos` / `id` / `ids`，`delete_ids` 保留 |
 | 2.5 | `pins` 混入地图节点 | ✅ **已修**：只返回当前板 schematic 里存在的组件（地图节点 `LevelGate` 已过滤） |
@@ -316,3 +316,10 @@ python tools/tccmd.py save
 - `tc.wait_ready()`、`tc.place_many()`、`tc.wire_many()`
 - `game.py --start` 现在**等到桥真的可用**才返回；`--ready` 可单独检查
 - 超时报错会区分：`game is busy with: …` / `bridge not ready - is the game running and patched?`
+
+### 补充（同轮后续修复）
+
+- **`wire` 的补点/densify**：传入拐点即可，桥会自动展开成逐格路径；斜线（同时改 x/y）直接报错。
+- **颜色**：`color` 合法范围 `0..11`；越界立即返回 `{"ok":false,"error":"color must be 0..11"}`，不再静默产生「看不见但通着」的线。
+- **多行脚本**：`tc.game('script', code='...')` 或插件 `tc_eval{code}`；代码以 `func run(ctx)` 执行，`ctx` 是桥节点（`ctx._o("backend")`、`ctx._board()`、`ctx._jsonify(x)`）。
+- **客户端**：`tc.py` 现在每个请求带 uuid 并严格匹配响应 id，彻底消除「读到上一条 `res.json`」的错乱（这也是之前 `wire` 看起来时不生效的原因之一）。

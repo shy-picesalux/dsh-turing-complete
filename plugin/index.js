@@ -342,7 +342,8 @@ export function apply(ctx, rawConfig) {
     description: 'Evaluate GDScript expressions inside the running game and return their values. Inputs backend, '
       + 'g, f, arch, tree, root and tcb are in scope. Use it for game state the other tools do not expose.',
     parameters: {
-      expr: { type: 'string', required: true, description: 'GDScript expression, for example "backend.get_level_trials(\'nand_gate\')".' },
+      expr: { type: 'string', description: 'GDScript expression, for example "backend.get_level_trials(\'nand_gate\')".' },
+      code: { type: 'string', description: 'Multi-line GDScript body instead of expr; runs as func run(ctx) and may return a value. ctx._o("backend") etc. give the game singletons.' },
     },
     output: {
       schema: {
@@ -352,6 +353,11 @@ export function apply(ctx, rawConfig) {
       render: (_args, value) => [{ type: 'text', text: value.text }],
     },
     async execute(args) {
+      if (args.code) {
+        const res = await bridge.cmd('script', { code: args.code })
+        if (!res.ok) throw new Error(res.error ?? 'script failed')
+        return { value: res.result, text: JSON.stringify(res.result) }
+      }
       const value = await bridge.evalOne(args.expr)
       return { value, text: JSON.stringify(value) }
     },
