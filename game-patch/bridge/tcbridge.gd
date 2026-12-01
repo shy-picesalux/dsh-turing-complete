@@ -835,7 +835,7 @@ func _cmd_shot(op):
 	_hide_title()
 	var img = get_viewport().get_texture().get_data()
 	img.flip_y()
-	var path = str(op.get("path", "D:/deepseek/work1/probe/shot.png"))
+	var path = str(op.get("path", BDIR + "/shot.png"))
 	var err = img.save_png(path)
 	return {"ok": err == OK, "path": path, "err": err}
 

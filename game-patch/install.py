@@ -24,11 +24,37 @@ EXT_MARK = '[ext_resource path="res://components/Output 4.gd" type="Script" id=1
 NODE_MARK = '[node name="print_version" type="Node" parent="."]'
 
 CANDIDATES = [
-    r"D:/dev/Turing.Complete.Build.10363006",
     r"D:/Steam/steamapps/common/Turing Complete",
     r"C:/Program Files (x86)/Steam/steamapps/common/Turing Complete",
     r"C:/Program Files/Steam/steamapps/common/Turing Complete",
+    os.path.join(os.environ.get("PROGRAMFILES", r"C:/Program Files"),
+                 "Steam/steamapps/common/Turing Complete"),
 ]
+
+
+def scan(roots=("C:/", "D:/", "E:/", "F:/"), depth=2):
+    """Best-effort lookup for a non-Steam install (top-level folders only)."""
+    def walk(base, level):
+        try:
+            names = os.listdir(base)
+        except OSError:
+            return None
+        for name in names:
+            path = os.path.join(base, name)
+            if not os.path.isdir(path):
+                continue
+            if os.path.isfile(os.path.join(path, "Turing Complete.exe")):
+                return path
+            if level > 1:
+                found = walk(path, level - 1)
+                if found:
+                    return found
+        return None
+    for root in roots:
+        found = walk(root, depth)
+        if found:
+            return found
+    return None
 
 
 def find_game(explicit):
@@ -37,7 +63,7 @@ def find_game(explicit):
     for cand in CANDIDATES:
         if os.path.isfile(os.path.join(cand, "Turing Complete.exe")):
             return cand
-    return None
+    return scan()
 
 
 def patch_scene(src):
