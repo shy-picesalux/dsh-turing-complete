@@ -85,7 +85,7 @@ export class Bridge {
     try { fs.unlinkSync(this.resPath) } catch { /* no stale answer */ }
     const id = randomUUID()
     const tmp = `${this.cmdPath}.${process.pid}.tmp`
-    fs.writeFileSync(tmp, JSON.stringify({ ...req, id }), 'utf8')
+    fs.writeFileSync(tmp, JSON.stringify({ ...req, _rid: id }), 'utf8')
     fs.renameSync(tmp, this.cmdPath)
 
     const deadline = Date.now() + this.timeoutMs
@@ -96,7 +96,7 @@ export class Bridge {
         if (!text.trim()) { await sleep(15); continue }
         let result
         try { result = JSON.parse(text) } catch { await sleep(15); continue }
-        if (result.id !== id) { await sleep(15); continue }
+        if (result._rid !== id) { await sleep(15); continue }
         try { fs.unlinkSync(this.resPath) } catch { /* the bridge already reaped it */ }
         return result
       }

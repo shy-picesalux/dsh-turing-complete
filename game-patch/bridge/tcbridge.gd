@@ -115,7 +115,7 @@ func _poll():
 	var parsed = JSON.parse(txt)
 	var rid = ""
 	if parsed.error == OK and typeof(parsed.result) == TYPE_DICTIONARY:
-		rid = str(parsed.result.get("id", ""))
+		rid = str(parsed.result.get("_rid", ""))
 	if rid != "" and rid == _last_id:
 		Directory.new().remove(CMD)
 		return
@@ -124,7 +124,7 @@ func _poll():
 	_log("cmd bytes=%d id=%s" % [txt.length(), rid])
 	# busy.json lets a client distinguish "the game is stuck inside one command"
 	# from "the game is dead" when a request times out.
-	_atomic_write(BDIR + "/busy", JSON.print({"pid": OS.get_process_id(), "id": rid, "cmd": txt.strip_edges().substr(0, 120), "msec": OS.get_ticks_msec()}, ""))
+	_atomic_write(BDIR + "/busy", JSON.print({"pid": OS.get_process_id(), "_rid": rid, "cmd": txt.strip_edges().substr(0, 120), "msec": OS.get_ticks_msec()}, ""))
 	var res = _handle(txt)
 	_write(res)
 	Directory.new().remove(BDIR + "/busy")
@@ -175,7 +175,7 @@ func _handle(txt):
 	var out = []
 	for op in ops:
 		out.append(_run_op(op))
-	return {"ok": true, "id": req.get("id", ""), "results": out}
+	return {"ok": true, "_rid": req.get("_rid", ""), "results": out}
 
 func _run_op(op):
 	var kind = str(op.get("op", "eval"))
