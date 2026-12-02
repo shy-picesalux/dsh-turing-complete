@@ -1,6 +1,6 @@
 {
   "name": "dsh-turing-complete",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "private": true,
   "type": "module",
   "description": "Drive the game Turing Complete from the agent: read state, build circuits, run tests.",

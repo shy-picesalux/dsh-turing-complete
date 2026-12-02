@@ -1,5 +1,11 @@
 # 更新记录
 
+## 0.4.1 — 文档补充
+
+- 手册新增三章：**2.9 沙盒模式**（playground 语义、默认只读、`dev`/`force` 逃逸、沙盒与架构电路共用一份 `circuit.data`）、**2.10 IO 组件**（20 个 `Level*` 原型、引脚偏移表、方向/扇出/交叉/120 点规则、位宽 `kind`）、**2.12 自定义组件与元件工坊**（64 位 id、`get_custom_pin_info` 的 `[标签, 种类]`、create/open/refresh 工作流、实例化与静默失效的坑）。
+- 原 2.12 的 6 行薄节扩写为完整章节，其后编号顺延至 2.16。
+- 打包内容同步手册。
+
 ## 0.4.0 — 整合版
 
 - 合并上游 `JackLukeli/dsh-turing-complete` 0.3.2：新增 `tc_custom`（工坊元件 list/create/open/refresh）、`tc_observe`（引脚电平观测，保留 64 位精度）、`tc_configure`（批量改参数并重编译）、`tc_input`（按组件 id 设输入）、`lib/net-route.js`（多网络布线）、Node 版安装器 `game-patch/install.mjs`、回归测试 `plugin/test/`。
