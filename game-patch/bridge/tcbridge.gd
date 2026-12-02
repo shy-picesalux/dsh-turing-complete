@@ -1244,6 +1244,12 @@ func _cmd(op):
 		return {"ok": true, "levels": _levels()}
 	elif name == "open":
 		return _cmd_open(op)
+	elif name == "customs":
+		return _cmd_customs(op)
+	elif name == "configure":
+		return _cmd_configure(op)
+	elif name == "observe":
+		return _cmd_observe(op)
 	elif name == "board":
 		return {"ok": true, "board": _board()}
 	elif name == "pins":
@@ -1291,3 +1297,71 @@ func _cmd(op):
 		return {"ok": true}
 	else:
 		return {"ok": false, "error": "unknown cmd " + name}
+
+# ===== 工坊元件（custom components）=====
+# 元件 id 是 64 位整数，JSON 里一律用十进制字符串传，避免 double 精度丢失。
+func _cmd_customs(op):
+	var backend = _o("backend")
+	var f = _o("f")
+	var action = str(op.get("action", "list"))
+	if action == "open" or action == "create":
+		var path = str(op.get("name", ""))
+		if path == "" or path.find("..") >= 0:
+			return {"ok": false, "error": "valid custom name required"}
+		if action == "create" and backend.get_custom_id(path) != 0:
+			return {"ok": false, "error": "custom component already exists"}
+		f.load_level("component_factory", path)
+		backend.set_factory_selected_schematic(path)
+		f.save_progress()
+		f.reload_custom_component(path)
+	elif action == "refresh":
+		if _o("g").level.name == "component_factory":
+			backend.set_factory_selected_schematic(backend.get_current_schematic_name())
+		f.save_progress()
+		f.reload_custom_component(str(op.get("name", backend.get_current_schematic_name())))
+	var out = []
+	for c in backend.get_custom_components():
+		out.append({"id": str(c[0]), "name": str(c[1]), "pins": _jsonify(backend.get_custom_pin_info(c[0]))})
+	return {"ok": true, "customs": out, "count": out.size()}
+
+# 修改组件的持久参数（Constant 值、注释），改完需要重编译。
+func _cmd_configure(op):
+	var backend = _o("backend")
+	var g = _o("g")
+	var f = _o("f")
+	var id = int(op.get("id", -1))
+	if not g.components.has(id):
+		return {"ok": false, "error": "unknown component " + str(id)}
+	var c = g.components[id]
+	if op.has("setting_1"):
+		backend.set_setting_1(id, int(op.setting_1))
+		c.setting_1 = int(op.setting_1)
+	if op.has("setting_2"):
+		backend.set_setting_2(id, int(op.setting_2))
+		c.setting_2 = int(op.setting_2)
+	if op.has("comment"):
+		backend.set_component_custom_string(id, str(op.comment))
+	c.update_visual()
+	f.level_should_reset()
+	get_node("/root/level/compile_update").update_after_prepare()
+	return {"ok": true, "id": id, "reload_recommended": true}
+
+# 观测每个引脚的电平/z 态（先 settle 一帧仿真，不推进 tick）。
+func _cmd_observe(op):
+	var g = _o("g")
+	var f = _o("f")
+	if op.get("settle", true):
+		f.simulate(g.inputs, g.NO_TICK)
+	var rows = []
+	for id in g.components.keys():
+		if op.has("ids") and not int(id) in op.ids:
+			continue
+		var c = g.components[id]
+		var ins = []
+		var outs = []
+		for p in c.input_pins:
+			ins.append({"value": str(p.state), "z": p.z_state, "kind": p.kind})
+		for p in c.output_pins:
+			outs.append({"value": str(p.state), "z": p.z_state, "kind": p.kind})
+		rows.append({"id": int(id), "kind": c.kind, "in": ins, "out": outs})
+	return {"ok": true, "components": rows, "tick": int(g.tick)}

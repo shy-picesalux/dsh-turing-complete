@@ -8,9 +8,52 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
-import { defineTool, ToolArgsError } from '@deepseek-ai/dsh-tools'
+// The DSH tool SDK (@deepseek-ai/dsh-tools) lives inside the application
+// archive and is NOT resolvable from a profile-linked plugin, so the plugin
+// ships the two tiny pieces it needs: a compact-spec normaliser and the error
+// type the tool registry understands.
+function normaliseSchema(schema) {
+  if (!schema || typeof schema !== 'object') return schema
+  if (Array.isArray(schema)) return schema.map(normaliseSchema)
+  const out = { ...schema }
+  if (out.type === 'object' && out.properties) {
+    const required = new Set(Array.isArray(out.required) ? out.required : [])
+    const props = {}
+    for (const [key, value] of Object.entries(out.properties)) {
+      const copy = { ...value }
+      if (copy.required === true) required.add(key)
+      delete copy.required
+      props[key] = normaliseSchema(copy)
+    }
+    out.properties = props
+    if (required.size > 0) out.required = [...required]
+    else delete out.required
+  }
+  if (out.type === 'array' && out.items) out.items = normaliseSchema(out.items)
+  return out
+}
+
+function defineTool(definition) {
+  if (!definition || typeof definition.name !== 'string') throw new TypeError('defineTool needs a name')
+  const tool = { ...definition }
+  if (tool.parameters) tool.parameters = normaliseSchema(tool.parameters)
+  if (tool.output && tool.output.schema) {
+    tool.output = { ...tool.output, schema: normaliseSchema(tool.output.schema) }
+  }
+  return tool
+}
+
+class ToolArgsError extends Error {
+  constructor(messages) {
+    const list = Array.isArray(messages) ? messages : [String(messages)]
+    super(list.join('; '))
+    this.name = 'ToolArgsError'
+    this.messages = list
+  }
+}
 import { Bridge, BridgeError } from './lib/bridge.js'
-import { absolutePins, blockedCells, bounds, routeCells } from './lib/route.js'
+import { NetRouter } from './lib/net-route.js'
+import { absolutePins, blockedCells, bounds, routeCells, owner, pinDir } from './lib/route.js'
 
 export const name = 'turing-complete'
 export const inject = ['tools']
@@ -69,6 +112,51 @@ export function apply(ctx, rawConfig) {
     gameDir: config.gameDir,
     exe: config.exe,
   })
+
+
+  ctx.tools.register(defineTool({
+    name: 'tc_custom',
+    description: 'List, create, open or refresh a component-factory schematic. IDs are exact decimal strings; place using kind Custom and custom_id.',
+    parameters: {
+      action: { type:'string', description:'list, create, open, refresh' },
+      name: { type:'string', description:'Factory schematic name' },
+    },
+    output: { schema:{type:'object',additionalProperties:true}, render:(_a,v)=>[{type:'text',text:JSON.stringify(v)}] },
+    async execute(args) { return bridge.cmd('customs', args) },
+  }))
+  ctx.tools.register(defineTool({
+    name: 'tc_observe',
+    description: 'Settle the real game circuit and read pin values. Values are decimal strings, preserving 64-bit data.',
+    parameters: { ids:{type:'array',items:{type:'integer'},description:'Component IDs; omit to read all'} },
+    output: { schema:{type:'object',additionalProperties:true}, render:(_a,v)=>[{type:'text',text:JSON.stringify(v)}] },
+    async execute(args) { return bridge.cmd('observe', args) },
+  }))
+
+
+  ctx.tools.register(defineTool({
+    name:'tc_configure',
+    description:'Apply component parameters in a batch, save and reload the current schematic to finish recompilation. Returns refreshed IDs; read the board again after use.',
+    parameters:{ updates:{type:'array',required:true,items:{type:'object',additionalProperties:true,properties:{id:{type:'integer',required:true},setting_1:{type:'integer'},setting_2:{type:'integer'},comment:{type:'string'}}}} },
+    output:{schema:{type:'object',additionalProperties:true},render:(_a,v)=>[{type:'text',text:JSON.stringify(v)}]},
+    async execute(args){
+      const status=(await bridge.cmd('status')).status
+      const result=await bridge.batch(args.updates.map(u=>({...u,op:'cmd',cmd:'configure'})))
+      const failed=result.find(r=>r.ok===false)
+      if(failed)throw new BridgeError(failed.error)
+      await bridge.cmd('save')
+      await bridge.cmd('open',{level:status.level,schematic:status.schematic})
+      return bridge.cmd('board')
+    },
+  }))
+
+
+  ctx.tools.register(defineTool({
+    name:'tc_input',
+    description:'Set factory input values by component ID; the bridge resolves their actual global input indices and settles the circuit. Use tc_configure for Constant8 matrix entries in the sandbox.',
+    parameters:{components:{type:'array',required:true,items:{type:'object',properties:{id:{type:'integer',required:true},value:{type:'integer',required:true}}}}},
+    output:{schema:{type:'object',additionalProperties:true},render:(_a,v)=>[{type:'text',text:JSON.stringify(v)}]},
+    async execute(args){return bridge.cmd('input',args)},
+  }))
 
   const connected = () => bridge.evalOne('1').then(() => true, () => false)
 
@@ -208,6 +296,7 @@ export function apply(ctx, rawConfig) {
         return {
           ...component,
           in: entry?.in ?? [],
+          area: entry?.area ?? [],
           out: entry?.out ?? [],
           absolute: absolutePins({ ...component, in: entry?.in ?? [], out: entry?.out ?? [] }),
         }
@@ -231,7 +320,11 @@ export function apply(ctx, rawConfig) {
         items: {
           type: 'object', additionalProperties: true,
           properties: {
-            op: { type: 'string', required: true, description: 'place, wire, route, delete, or clear.' },
+            op: { type: 'string', required: true, description: 'place, wire, route, configure, delete, or clear.' },
+            custom_id: {type:'string',description:'Exact decimal ID from tc_custom for kind Custom.'},
+            setting_1:{type:'integer',description:'Primary parameter, e.g. Constant8 value.'},
+            setting_2:{type:'integer',description:'Secondary parameter.'},
+            id:{type:'integer',description:'Component ID for configure.'},
             kind: { type: 'string', description: 'Component kind for place, such as "Nand" or "Not".' },
             pos: { type: 'array', description: 'Grid cell for place, for example [0,0].', items: { type: 'integer' } },
             rot: { type: 'integer', description: 'Rotation in quarter turns for place, 0 to 3.' },
@@ -264,7 +357,7 @@ export function apply(ctx, rawConfig) {
         try {
           if (op.op === 'place') {
             const res = await bridge.cmd('place', {
-              kind: op.kind, pos: op.pos ?? [0, 0], rot: op.rot ?? 0, comment: op.comment ?? '',
+              ...op, kind: op.kind, pos: op.pos ?? [0, 0], rot: op.rot ?? 0,
             })
             log.push(`place ${op.kind}@${point(op.pos ?? [0, 0])} → id ${res.id}`)
           } else if (op.op === 'wire') {
@@ -276,10 +369,29 @@ export function apply(ctx, rawConfig) {
             const pins = (await bridge.cmd('pins')).pins
             const blocked = blockedCells(pins)
             const box = bounds(pins)
-            const path = routeCells(op.from, op.to, blocked, box)
+            const source = owner(pins, op.from)
+            const target = owner(pins, op.to)
+            const exit = source ? pinDir(source, op.from) : null
+            const entry = target ? pinDir(target, op.to).map(n => -n) : null
+            const forbidFirst = [[1,0],[-1,0],[0,1],[0,-1]].filter(d => exit && (d[0] !== exit[0] || d[1] !== exit[1]))
+            const router = new NetRouter(pins, 24)
+            const board = (await bridge.cmd('board')).board
+            for (const wire of board.wires) {
+              const start = wire.points[0]
+              const component = owner(pins, start)
+              const index = component ? absolutePins(component).out.findIndex(p => p[0] === start[0] && p[1] === start[1]) : -1
+              const net = index >= 0 ? component.id + ':' + index : 'wire:' + wire.id
+              router.reserve(wire.points, net)
+            }
+            const outputIndex = source ? absolutePins(source).out.findIndex(p => p[0] === op.from[0] && p[1] === op.from[1]) : -1
+            const net = outputIndex >= 0 ? source.id + ':' + outputIndex : 'new'
+            const path = router.route(op.from, op.to, net, exit ?? [1,0], entry ?? [1,0])
             if (path === null) throw new Error(`no route from ${point(op.from)} to ${point(op.to)}`)
             const res = await bridge.cmd('wire', { points: path, color: op.color ?? 0, comment: op.comment ?? '' })
             log.push(`route ${point(op.from)}→${point(op.to)} via ${path.length} cells → id ${res.id}`)
+          } else if (op.op === 'configure') {
+            await bridge.cmd('configure', { ...op, op: undefined })
+            log.push(`configured ${op.id}`)
           } else if (op.op === 'delete') {
             const res = await bridge.cmd('delete', { point: op.point })
             log.push(`delete ${point(op.point)} → ${JSON.stringify(res.deleted ?? res)}`)
@@ -327,7 +439,7 @@ export function apply(ctx, rawConfig) {
         status = await tickOnce(bridge)
         trace.push(`tick ${status.tick} in [${(status.inputs ?? []).join(',')}] out [${(status.outputs ?? []).join(',')}]`
           + `${status.complete ? ' complete' : ''}`)
-        if (status.complete) break
+        if (untilComplete && status.complete) break
       }
       return {
         status,
@@ -342,8 +454,7 @@ export function apply(ctx, rawConfig) {
     description: 'Evaluate GDScript expressions inside the running game and return their values. Inputs backend, '
       + 'g, f, arch, tree, root and tcb are in scope. Use it for game state the other tools do not expose.',
     parameters: {
-      expr: { type: 'string', description: 'GDScript expression, for example "backend.get_level_trials(\'nand_gate\')".' },
-      code: { type: 'string', description: 'Multi-line GDScript body instead of expr; runs as func run(ctx) and may return a value. ctx._o("backend") etc. give the game singletons.' },
+      expr: { type: 'string', required: true, description: 'GDScript expression, for example "backend.get_level_trials(\'nand_gate\')".' },
     },
     output: {
       schema: {
@@ -353,11 +464,6 @@ export function apply(ctx, rawConfig) {
       render: (_args, value) => [{ type: 'text', text: value.text }],
     },
     async execute(args) {
-      if (args.code) {
-        const res = await bridge.cmd('script', { code: args.code })
-        if (!res.ok) throw new Error(res.error ?? 'script failed')
-        return { value: res.result, text: JSON.stringify(res.result) }
-      }
       const value = await bridge.evalOne(args.expr)
       return { value, text: JSON.stringify(value) }
     },

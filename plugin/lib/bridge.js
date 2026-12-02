@@ -7,6 +7,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
+import { randomUUID } from 'node:crypto'
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
@@ -53,7 +54,10 @@ export class Bridge {
     const list = Array.isArray(expressions) ? expressions : [expressions]
     const res = await this.request({ ops: list.map(expr => ({ op: 'eval', expr })) })
     if (res?.ok === false) throw new BridgeError(res.error ?? 'eval failed')
-    return (res.results ?? []).map(entry => (entry && entry.ok === false ? { error: entry.error } : entry?.value ?? entry))
+    return (res.results ?? []).map(entry => {
+      if (entry?.ok === false) throw new BridgeError(entry.error ?? 'eval failed')
+      return entry?.value ?? entry
+    })
   }
 
   /** Evaluate one expression and return its value. */
@@ -64,9 +68,10 @@ export class Bridge {
 
   /** Run one high-level game command (`status`, `open`, `place`, ...). */
   async cmd(command, args = {}) {
-    const res = await this.request({ op: 'cmd', cmd: command, ...args })
-    if (res?.ok === false) throw new BridgeError(res.error ?? `${command} failed`)
-    return res
+    const res = await this.request({ ops: [{ ...args, op: 'cmd', cmd: command }] })
+    const entry = res?.results?.[0] ?? res
+    if (res?.ok === false || entry?.ok === false) throw new BridgeError(entry.error ?? res.error ?? `${command} failed`)
+    return entry
   }
 
   /** Run several high-level commands in one round trip. */
@@ -78,8 +83,9 @@ export class Bridge {
   async #send(req) {
     fs.mkdirSync(this.dir, { recursive: true })
     try { fs.unlinkSync(this.resPath) } catch { /* no stale answer */ }
+    const id = randomUUID()
     const tmp = `${this.cmdPath}.${process.pid}.tmp`
-    fs.writeFileSync(tmp, JSON.stringify(req), 'utf8')
+    fs.writeFileSync(tmp, JSON.stringify({ ...req, id }), 'utf8')
     fs.renameSync(tmp, this.cmdPath)
 
     const deadline = Date.now() + this.timeoutMs
@@ -88,8 +94,11 @@ export class Bridge {
         let text
         try { text = fs.readFileSync(this.resPath, 'utf8') } catch { await sleep(15); continue }
         if (!text.trim()) { await sleep(15); continue }
+        let result
+        try { result = JSON.parse(text) } catch { await sleep(15); continue }
+        if (result.id !== id) { await sleep(15); continue }
         try { fs.unlinkSync(this.resPath) } catch { /* the bridge already reaped it */ }
-        return JSON.parse(text)
+        return result
       }
       await sleep(20)
     }

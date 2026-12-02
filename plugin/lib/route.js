@@ -26,7 +26,8 @@ export function blockedCells(components) {
   const blocked = new Set()
   for (const component of components) {
     const { in: ins, out: outs } = absolutePins(component)
-    const cells = [...ins, ...outs, component.pos]
+    const area = (component.area ?? []).map(p => [component.pos[0]+p[0], component.pos[1]+p[1]])
+    const cells = [...ins, ...outs, ...area, component.pos]
     const xs = cells.map(c => c[0])
     const ys = cells.map(c => c[1])
     for (let x = Math.min(...xs); x <= Math.max(...xs); x += 1) {
@@ -50,10 +51,13 @@ export function bounds(components, margin = 6) {
 
 /** Direction pointing from the component body out through `cell`. */
 export function pinDir(component, cell) {
-  const dx = cell[0] - component.pos[0]
-  const dy = cell[1] - component.pos[1]
-  if (Math.abs(dx) >= Math.abs(dy)) return [Math.sign(dx) || 1, 0]
-  return [0, Math.sign(dy) || 1]
+  const dx = cell[0] - component.pos[0], dy = cell[1] - component.pos[1]
+  const adjacent = [[1,0],[-1,0],[0,1],[0,-1]].filter(([x,y]) => (component.area ?? []).some(p => p[0] === dx-x && p[1] === dy-y))
+  if (adjacent.length === 1) return adjacent[0]
+  const output = (component.out ?? []).some(p => p.pos[0] === dx && p.pos[1] === dy)
+  const directions = [[1,0],[0,1],[-1,0],[0,-1]]
+  const index = ((component.rot ?? 0) + (output ? 0 : 2)) % 4
+  return directions[(index + 4) % 4]
 }
 
 /** The component that owns the given absolute pin cell. */
