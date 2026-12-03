@@ -5,6 +5,8 @@
 > **完整手册（强烈建议先读）**：[docs/手册-底层架构与使用.md](docs/手册-底层架构与使用.md) —— 游戏底层架构（pck / backend.dll / 场景树 / 存档 / 判题 / 时序 / **沙盒 / IO 组件 / 元件工坊**）、桥协议、全部命令、13 个工具、踩坑清单与排错表。
 >
 > 版本 0.4.0：整合了上游 `JackLukeli/dsh-turing-complete` 0.3.2（工坊元件、引脚观测、Node 安装器、回归测试）与本地全部能力。
+>
+> **实战案例**：[docs/PRACTICE-electronic-calendar.md](docs/PRACTICE-electronic-calendar.md) —— 用桥在沙盒里程序化搭建电子万年历（20 个数码管两排显示、IO Keyboard 中断调时、系统时间对齐、备份恢复与相机截图验收），含完整工作流与实测踩坑清单。
 
 ```
 ┌───────────────┐   tools    ┌────────────────┐  cmd.json   ┌─────────────────────┐
